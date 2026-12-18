@@ -1,0 +1,50 @@
+[
+  {
+    "query": "How do I troubleshoot VPN connection issues and MFA?",
+    "expected_file": "vpn_network_troubleshooting.md"
+  },
+  {
+    "query": "What is the policy for leave, PTO, and attendance?",
+    "expected_file": "leave_pto_attendance_policy.md"
+  },
+  {
+    "query": "How do payroll, tax, and reimbursement claims work?",
+    "expected_file": "payroll_tax_reimbursement_policy.md"
+  },
+  {
+    "query": "What is the SSO Okta MFA access policy?",
+    "expected_file": "sso_okta_mfa_access_policy.md"
+  },
+  {
+    "query": "How do I request laptop hardware or software provisioning?",
+    "expected_file": "laptop_hardware_software_provisioning.md"
+  },
+  {
+    "query": "What is the remote and hybrid work policy?",
+    "expected_file": "remote_hybrid_work_policy.md"
+  },
+  {
+    "query": "Explain the PoSH prevention of sexual harassment policy",
+    "expected_file": "posh_prevention_of_sexual_harassment_policy.md"
+  },
+  {
+    "query": "How does annual increment and compensation review work?",
+    "expected_file": "annual_increment_compensation_policy.md"
+  },
+  {
+    "query": "What are the data privacy and PII handling rules?",
+    "expected_file": "data_privacy_pii_handling_policy.md"
+  },
+  {
+    "query": "Explain the incident ticket lifecycle SOP",
+    "expected_file": "incident_ticket_lifecycle_sop.md"
+  },
+  {
+    "query": "How does onboarding and offboarding exit policy work?",
+    "expected_file": "onboarding_offboarding_exit_policy.md"
+  },
+  {
+    "query": "What is the travel expense reimbursement policy?",
+    "expected_file": "travel_expense_reimbursement_policy.md"
+  }
+]
