@@ -61,6 +61,15 @@ interface ChatMsg {
 const PROMPT_COST_PER_M = 0.15
 const COMPLETION_COST_PER_M = 0.6
 
+function createThreadId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `web-${crypto.randomUUID().slice(0, 8)}`
+  }
+  const fallback =
+    Date.now().toString(36).slice(-4) + Math.random().toString(36).slice(2, 6)
+  return `web-${fallback}`
+}
+
 export default function App() {
   const [tab, setTab] = useState<Tab>('chat')
   const [health, setHealth] = useState<HealthResponse | null>(null)
@@ -77,7 +86,7 @@ export default function App() {
   const [tickets, setTickets] = useState<Ticket[]>([])
   const [expandedTrace, setExpandedTrace] = useState<Record<number, boolean>>({})
   const [activeDoc, setActiveDoc] = useState<{ title: string; anchor?: string; content: string } | null>(null)
-  const [threadId] = useState(() => `web-${crypto.randomUUID().slice(0, 8)}`)
+  const [threadId] = useState(() => createThreadId())
 
   const chatEndRef = useRef<HTMLDivElement | null>(null)
 
