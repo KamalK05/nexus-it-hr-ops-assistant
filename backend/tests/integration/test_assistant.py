@@ -61,7 +61,7 @@ def test_infer_priority_from_keywords(text: str, expected_priority: str):
 
 def test_hybrid_search_returns_local_path(tmp_path: Path):
     """Verifies hybrid_kb_search returns chunks backed by local Markdown paths."""
-    docs_dir = Path(__file__).resolve().parents[2] / "data" / "kb_docs"
+    docs_dir = Path(__file__).resolve().parents[3] / "data" / "kb_docs"
     chroma_dir = tmp_path / "chroma"
     results = hybrid_kb_search(
         query="VPN connection issue MFA",
