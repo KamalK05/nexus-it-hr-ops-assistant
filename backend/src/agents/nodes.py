@@ -1,19 +1,29 @@
-"""LangGraph state machine implementing hybrid RAG, agentic ticket escalation, and Done confirmation."""
+"""LangGraph node implementations for context loading, decision routing, and tool event recording."""
 
 import json
-import re
-import sqlite3
 import time
-from pathlib import Path
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
-from langgraph.checkpoint.base import BaseCheckpointSaver
-from langgraph.checkpoint.sqlite import SqliteSaver
-from langgraph.graph import END, START, StateGraph
-from langgraph.prebuilt import ToolNode, tools_condition
 
+from src.agents.helpers import (
+    _append_step,
+    _build_jira_description,
+    _estimate_tokens,
+    _extract_employee_id,
+    _extract_ticket_id,
+    _format_kb_response,
+    _is_assigned_tickets_request,
+    _is_completion_request,
+    _is_employee_details_request,
+    _is_informational_query,
+    _is_pure_policy_query,
+    _is_unresolved_issue_query,
+    _parse_yes_no,
+    _select_model_window,
+)
+from src.agents.prompts import SYSTEM_PROMPT
 from src.config.config import settings
 from src.database.db import get_employee, lookup_tickets
 from src.knowledge.kb_ingestion import hybrid_kb_search
@@ -24,369 +34,18 @@ from src.security.pii_guard import pii_redactor
 from src.tools import (
     TOOLS,
     _TICKET_VERB_RE,
-    build_agentic_description,
     complete_ticket_tool,
     create_ticket_tool,
+    employee_lookup_tool,
     has_concrete_symptom_signal,
     infer_priority_from_keywords,
     infer_support_team,
     is_vague_ticket_request,
     polish_issue_summary,
     synthesize_ticket_fields,
-    employee_lookup_tool,
 )
 
 logger = get_logger("it_ops.graph", settings.log_dir, settings.log_level)
-
-SUMMARIZE_THRESHOLD = 20
-KEEP_RECENT_MESSAGES = 5
-
-SYSTEM_PROMPT = """You are an agentic AI IT & HR Operations Assistant.
-Follow these rules carefully:
-1. POLICY & TROUBLESHOOTING QUERIES:
-   - Always call `knowledge_search` first to retrieve troubleshooting steps or policy details.
-   - Cite the local document path (`local_path`) from `knowledge_search`—never invent external company URLs.
-   - When answering a troubleshooting or issue query, end by asking clearly in a **Yes/No** manner whether the issue still persists and needs further troubleshooting or ticket escalation.
-2. AUTOMATED AGENTIC TICKET CREATION:
-   - If the user confirms they still need help / want a ticket created:
-     a) Check if `employee_id` is already known; if not, ask explicitly for their Employee ID.
-     b) Ask for a brief description of the issue if not yet provided.
-     c) Decide `support_team` (`IT` -> `CORPIT-*`, `HR` -> `CORPHR-*`) and `priority` based on severity keywords (`prod`, `production`, `critical`, `fatal`, `screen stuck`, `outage`, `down`, `urgent`, `blocker`, `security`, etc.).
-     d) Construct a clear structured description from your side and call `create_ticket` directly.
-3. TICKET LOOKUP:
-   - Use `ticket_lookup` for checking existing tickets.
-   - If the user asks for tickets assigned to them without providing an Employee ID in the request, ask explicitly for their Employee ID before returning any tickets. Never dump all tickets across all employees.
-   - When filtering by assignee, pass `assigned_to=<EMPLOYEE_ID>` and return only tickets assigned to that exact Employee ID.
-4. TICKET COMPLETION (`Done`):
-   - When a user says a ticket is completed and should move to `Done`, ask for the Ticket ID and double-confirm their Employee ID, fetch the ticket details, verify both IDs match, verify the ticket is currently `In Progress`, and ask a **Yes/No** confirmation before moving it to `Done`.
-   - Security rule: If the provided Employee ID does NOT match the ticket, state clearly that verification failed and no change was made. NEVER disclose who owns/is assigned the ticket and NEVER suggest or hint which Employee ID to enter.
-5. EMPLOYEE DIRECTORY LOOKUP (SQLite DB — NEVER ChromaDB):
-   - When a user asks for employee details (name, email, phone number, address, department, role, location, or working status) by Employee ID, ALWAYS call `employee_lookup` (SQLite DB) and NEVER call `knowledge_search` (ChromaDB).
-   - If the user asks for employee details without providing an Employee ID, ask for the Employee ID (e.g., `EMP0001`).
-6. DOCUMENT POLISHING:
-   - When a user provides a document `job_id` (e.g., `doc-1a2b3c4d`) and asks to fix spelling, grammar, or improve sentences, call `polish_document` to execute the Plan -> Execute -> Review -> Judge -> Grounding workflow.
-"""
-
-SUMMARY_SYSTEM_PROMPT = """Summarize older operational conversation turns concisely while preserving employee IDs, ticket IDs (CORPIT-* / CORPHR-*), statuses, priorities, and pending actions."""
-
-
-def _build_jira_description(
-    employee_id: str,
-    support_team: str,
-    priority: str,
-    issue_details: str,
-    category: str = "General Support",
-) -> str:
-    cleaned_details = re.sub(
-        r"^\[Agentic Triage Summary\].*?Issue Details:\s*",
-        "",
-        (issue_details or "").strip(),
-        flags=re.DOTALL | re.IGNORECASE,
-    ).strip()
-
-    clean = polish_issue_summary(cleaned_details) or cleaned_details
-    if clean and not clean.endswith("."):
-        clean += "."
-    emp_clean = (employee_id or "").strip().upper()
-    dept_prefix = "CORPIT-*" if support_team == "IT" else "CORPHR-*"
-    return (
-        f"[Agentic Triage Summary]\n"
-        f"- Requester Employee ID: {emp_clean}\n"
-        f"- Routed Department: {support_team} ({dept_prefix})\n"
-        f"- Assessed Priority: {priority}\n"
-        f"- Issue Details: {clean}"
-    )
-
-
-def create_sqlite_checkpointer(checkpoint_db_path: Path = settings.checkpoint_db_path) -> SqliteSaver:
-    """Initializes and returns a SQLite checkpointer for LangGraph state persistence."""
-    checkpoint_db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(checkpoint_db_path), check_same_thread=False)
-    saver = SqliteSaver(conn)
-    saver.setup()
-    return saver
-
-
-def _extract_employee_id(text: str) -> str | None:
-    match = re.search(r"\b(EMP\d{3,6})\b", (text or "").upper())
-    return match.group(1) if match else None
-
-
-def _extract_ticket_id(text: str) -> str | None:
-    match = re.search(r"\b((?:CORPIT|CORPHR|SAD|HRA|OPS)-\d+)\b", (text or "").upper())
-    return match.group(1) if match else None
-
-
-def _parse_yes_no(text: str) -> bool | None:
-    cleaned = re.sub(r"[^a-z0-9\s]", "", (text or "").strip().lower())
-    tokens = set(cleaned.split())
-    if tokens & {"yes", "y", "yeah", "yep", "confirm", "confirmed", "proceed", "ok", "okay", "sure"}:
-        return True
-    if tokens & {"no", "n", "nope", "cancel", "stop", "resolved", "fixed"}:
-        return False
-    return None
-
-
-def _is_assigned_tickets_request(text: str) -> bool:
-    low = (text or "").lower()
-    return any(
-        phrase in low
-        for phrase in (
-            "tickets assigned to me",
-            "assigned to me",
-            "my assigned tickets",
-            "tickets assigned to",
-            "fetch my tickets",
-            "my tickets",
-        )
-    )
-
-
-def _is_completion_request(text: str) -> bool:
-    low = (text or "").lower()
-    return any(
-        phrase in low
-        for phrase in (
-            "move to done",
-            "mark as done",
-            "mark done",
-            "completed the ticket",
-            "completed my ticket",
-            "ticket is completed",
-            "close the ticket",
-            "close ticket",
-            "finished the ticket",
-        )
-    )
-
-
-_INFO_QUERY_PREFIX_RE = re.compile(
-    r"^\s*(?:hi|hello|hey)?[,\s]*(?:can|could|would|will)\s+you\s+(?:please\s+)?"
-    r"(?:let\s+me\s+know|tell\s+me|explain|share|describe|provide\s+(?:details|info|information))\b"
-    r"|^\s*(?:what\s+(?:is|are)|how\s+(?:do|does|can|to)|tell\s+me\s+about|info(?:rmation)?\s+(?:on|about)|guide\s+(?:for|on))\b",
-    re.IGNORECASE,
-)
-
-
-def _is_informational_query(text: str) -> bool:
-    """Returns True when the user is asking a general informational/KB question rather than reporting an active incident."""
-    cleaned = re.sub(r"\s+", " ", (text or "").strip())
-    if not cleaned or _TICKET_VERB_RE.search(cleaned):
-        return False
-    if re.search(r"\b(?:my|our|i\s+am|i'm|im|we\s+are|we're)\b", cleaned, re.IGNORECASE) and has_concrete_symptom_signal(cleaned):
-        return False
-    return bool(_INFO_QUERY_PREFIX_RE.search(cleaned))
-
-
-def _is_pure_policy_query(text: str) -> bool:
-    if _is_informational_query(text):
-        return True
-    low = (text or "").lower()
-    issue_signals = (
-        "vpn", "issue", "error", "problem", "not working", "stuck", "disconnect",
-        "login", "sso", "okta", "outage", "crash", "troubleshoot", "bug", "down",
-    )
-    policy_signals = (
-        "leave", "vacation", "pto", "holiday", "holidays", "payroll", "salary",
-        "tax", "insurance", "benefit", "benefits", "travel", "expense", "reimbursement",
-        "handbook", "conduct", "onboarding", "offboarding", "appraisal", "policy",
-    )
-    return any(p in low for p in policy_signals) and not any(i in low for i in issue_signals)
-
-
-def _is_unresolved_issue_query(text: str) -> bool:
-    if _is_pure_policy_query(text) or _is_informational_query(text):
-        return False
-    low = (text or "").lower()
-    return any(
-        kw in low
-        for kw in (
-            "vpn", "issue", "error", "problem", "not working", "stuck", "disconnect",
-            "login", "sso", "okta", "mfa", "2fa", "password", "locked out", "certificate",
-            "wifi", "wi-fi", "network", "laptop", "slack", "jira", "confluence",
-            "aws", "outage", "crash", "troubleshoot",
-        )
-    )
-
-
-def _resolve_policy_doc_url(fname: str, anchor: str | None = None, local_path: str = "") -> str | None:
-    base_url = (
-        getattr(settings, "policy_docs_base_url", None)
-        or getattr(settings, "kb_policy_url", None)
-        or getattr(settings, "docs_base_url", None)
-        or ""
-    ).strip()
-    if base_url:
-        clean_base = base_url.rstrip("/")
-        clean_fname = fname.strip().lstrip("/")
-        frag = f"#{anchor.strip().lstrip('#')}" if anchor else ""
-        return f"{clean_base}/{clean_fname}{frag}"
-
-    from src.knowledge.kb_viewer import build_kb_viewer_url
-    raw_target = local_path.strip() or (f"{fname}#{anchor.lstrip('#')}" if anchor else fname)
-    return build_kb_viewer_url(raw_target)
-
-
-def _format_source_label(local_path: str) -> str:
-    raw = (local_path or "").strip()
-    if not raw:
-        return ""
-    if "#" in raw:
-        base_path, anchor = raw.split("#", 1)
-        fname = base_path.rstrip("/").split("/")[-1]
-        clean_anchor = anchor.strip().lstrip("#")
-        policy_url = _resolve_policy_doc_url(fname, clean_anchor, local_path=raw)
-        anchor_text = f"[*(#{clean_anchor})*]({policy_url})" if policy_url else f"*(#{clean_anchor})*"
-        return f"Source: `{fname}` {anchor_text}"
-    fname = raw.rstrip("/").split("/")[-1]
-    policy_url = _resolve_policy_doc_url(fname, local_path=raw)
-    file_text = f"[`{fname}`]({policy_url})" if policy_url else f"`{fname}`"
-    return f"Source: {file_text}"
-
-
-def _sanitize_kb_body(raw_content: str) -> str:
-    txt = re.sub(r"\n{3,}", "\n\n", (raw_content or "").strip())
-    txt = re.sub(r"[ \t]+", " ", txt)
-    lines = []
-    for ln in txt.splitlines():
-        s = ln.strip()
-        if not s:
-            continue
-        if re.match(r"^#{1,6}\s+", s):
-            s = re.sub(r"^#{1,6}\s+", "", s).strip("* ")
-        lines.append(s)
-    return " ".join(lines)
-
-
-def _format_kb_response(articles: list[dict[str, Any]], offer_ticket: bool) -> str:
-    bullet_lines: list[str] = []
-    for art in articles:
-        topic = (art.get("topic") or "Policy").strip()
-        section = (art.get("section") or "Overview").strip()
-        full_text = _sanitize_kb_body(art.get("content") or "")
-        title = f"**{topic}**" if section.lower() == topic.lower() else f"**{topic} — {section}**"
-        sec_escaped = re.escape(section)
-        full_text = re.sub(rf"^(?:{sec_escaped}\s*[:\-—]?\s*)+", "", full_text, flags=re.IGNORECASE).strip()
-
-        src_label = _format_source_label(art.get("local_path", ""))
-        detail_part = full_text if full_text else ""
-        if detail_part and src_label:
-            bullet_lines.append(f"- {title}: {detail_part} — {src_label}")
-        elif detail_part:
-            bullet_lines.append(f"- {title}: {detail_part}")
-        elif src_label:
-            bullet_lines.append(f"- {title} — {src_label}")
-        else:
-            bullet_lines.append(f"- {title}")
-
-    if not bullet_lines:
-        bullet_lines.append("- Check network/VPN connectivity, sign out and sign back in, and verify local firewall/permissions.")
-
-    body = "Here is what I found in our local knowledge base:\n\n" + "\n".join(bullet_lines)
-    if offer_ticket:
-        return (
-            body
-            + "\n\nIf the issue still persists and you need more troubleshooting or a support ticket created, "
-            "please reply **Yes** or **No**."
-        )
-    return body
-
-
-def _estimate_tokens(text: str) -> int:
-    words = len((text or "").split())
-    return max(1, int(round(words * 1.25))) if (text or "").strip() else 0
-
-
-def _append_step(existing_steps: list[dict[str, Any]], step_name: str, detail: str, employee_id: str | None) -> list[dict[str, Any]]:
-    steps = list(existing_steps or [])
-    steps.append({
-        "step": step_name,
-        "detail": detail,
-        "employee_id": employee_id or "UNSPECIFIED",
-        "timestamp": time.strftime("%H:%M:%S"),
-    })
-    return steps[-30:]
-
-
-def _format_messages_for_summary(msgs: list[Any]) -> str:
-    lines: list[str] = []
-    for m in msgs:
-        mtype = getattr(m, "type", type(m).__name__)
-        content = getattr(m, "content", "")
-        if isinstance(content, list):
-            content = json.dumps(content)
-        text = str(content).strip()
-        if not text:
-            continue
-        if mtype == "human":
-            lines.append(f"User: {text}")
-        elif mtype == "ai" and not getattr(m, "tool_calls", None):
-            lines.append(f"Assistant: {text}")
-        elif mtype == "tool":
-            lines.append(f"Tool({getattr(m, 'name', 'tool')}): {text[:250]}")
-    return "\n".join(lines)
-
-
-def _select_model_window(
-    messages: list[Any],
-    existing_summary: str | None,
-    summarized_count: int,
-    config: RunnableConfig,
-) -> tuple[str | None, int, list[Any], dict[str, Any] | None]:
-    total = len(messages)
-    if total <= SUMMARIZE_THRESHOLD:
-        return existing_summary, summarized_count, list(messages), None
-
-    cutoff = max(0, total - KEEP_RECENT_MESSAGES)
-    recent_msgs = list(messages[cutoff:])
-    safe_summarized_count = min(max(0, summarized_count), cutoff)
-    new_chunk = messages[safe_summarized_count:cutoff]
-    if not new_chunk:
-        return existing_summary, cutoff, recent_msgs, None
-
-    transcript = _format_messages_for_summary(new_chunk)
-    if not transcript.strip():
-        return existing_summary, cutoff, recent_msgs, None
-
-    t0 = time.perf_counter()
-    redacted_tx = pii_redactor.redact(transcript)
-    sum_llm = get_resilient_llm(temperature=0.0)
-    sum_resp: AIMessage = sum_llm.invoke(
-        [
-            SystemMessage(content=SUMMARY_SYSTEM_PROMPT),
-            HumanMessage(
-                content=f"Existing Summary:\n{existing_summary or 'None'}\n\nNew Messages:\n{redacted_tx.redacted_text}"
-            ),
-        ],
-        config=config,
-    )
-    latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-    usage = getattr(sum_resp, "usage_metadata", None) or {}
-    p_tok = int(usage.get("input_tokens", 0))
-    c_tok = int(usage.get("output_tokens", 0))
-    t_tok = int(usage.get("total_tokens", p_tok + c_tok))
-    token_entry = {
-        "node": "conversation_summarizer",
-        "model": settings.openai_model,
-        "intent": "summarize_history",
-        "prompt_tokens": p_tok,
-        "completion_tokens": c_tok,
-        "total_tokens": t_tok,
-        "latency_ms": latency_ms,
-    }
-    restored_summary = pii_redactor.restore(str(sum_resp.content).strip(), redacted_tx.mapping)
-    return restored_summary, cutoff, recent_msgs, token_entry
-
-
-def _is_employee_details_request(text: str) -> bool:
-    low = (text or "").lower()
-    profile_terms = (
-        "employee details", "employee info", "employee profile", "staff details",
-        "phone", "mobile", "contact", "address", "email", "department", "role",
-        "designation", "location", "who is emp", "details of emp", "details for emp",
-    )
-    return any(term in low for term in profile_terms) and not _is_completion_request(text)
-
 
 def context_and_intent_node(state: AssistantState, config: RunnableConfig) -> dict[str, Any]:
     thread_id = config.get("configurable", {}).get("thread_id", "unknown")
@@ -1287,22 +946,3 @@ def record_tool_events_node(state: AssistantState, config: RunnableConfig) -> di
         "flow_steps": steps,
         "last_created_ticket": last_created,
     }
-
-
-def build_assistant_graph(checkpointer: BaseCheckpointSaver | None = None):
-    builder = StateGraph(AssistantState)
-    tool_node = ToolNode(TOOLS, handle_tool_errors=True)
-
-    builder.add_node("context_and_intent", context_and_intent_node)
-    builder.add_node("agent", agent_decision_node)
-    builder.add_node("tools", tool_node)
-    builder.add_node("record_tool_events", record_tool_events_node)
-
-    builder.add_edge(START, "context_and_intent")
-    builder.add_edge("context_and_intent", "agent")
-    builder.add_conditional_edges("agent", tools_condition, {"tools": "tools", END: END})
-    builder.add_edge("tools", "record_tool_events")
-    builder.add_edge("record_tool_events", "agent")
-
-    active_checkpointer = checkpointer if checkpointer is not None else create_sqlite_checkpointer()
-    return builder.compile(checkpointer=active_checkpointer)

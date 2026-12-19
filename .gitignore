@@ -60,3 +60,21 @@ logs/
 .DS_Store
 Thumbs.db
 *.tmp
+
+# =============================================================================
+# Runtime data (generated at runtime / mounted on EFS, never committed)
+# =============================================================================
+data/chroma_db/
+data/sqlite-db/
+logs/*.log
+!logs/.gitkeep
+
+# =============================================================================
+# Local env, caches & OS files
+# =============================================================================
+.env
+.DS_Store
+__MACOSX/
+frontend/.vite/
+**/__pycache__/
+*.py[cod]

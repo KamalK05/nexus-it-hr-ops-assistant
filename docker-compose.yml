@@ -1,0 +1,34 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: nexusops-api
+    env_file:
+      - .env
+    environment:
+      - ENABLE_EMBEDDED_BATCH_WORKER=true
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data/kb_docs:/app/data/kb_docs:ro
+      - ./data/chroma_db:/app/data/chroma_db
+      - ./data/sqlite-db:/app/data/sqlite-db
+      - ./logs:/app/logs
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  ui:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: nexusops-ui
+    ports:
+      - "80:80"
+    depends_on:
+      api:
+        condition: service_healthy

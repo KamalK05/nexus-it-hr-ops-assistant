@@ -61,7 +61,7 @@ def test_infer_priority_from_keywords(text: str, expected_priority: str):
 
 def test_hybrid_search_returns_local_path(tmp_path: Path):
     """Verifies hybrid_kb_search returns chunks backed by local Markdown paths."""
-    docs_dir = Path(__file__).resolve().parents[1] / "data" / "kb_docs"
+    docs_dir = Path(__file__).resolve().parents[2] / "data" / "kb_docs"
     chroma_dir = tmp_path / "chroma"
     results = hybrid_kb_search(
         query="VPN connection issue MFA",
@@ -82,16 +82,14 @@ def test_complete_ticket_verifies_employee_id(isolated_db: Path, monkeypatch: py
     orig_lookup = db_mod.lookup_tickets
     orig_mark_done = db_mod.mark_ticket_done
     monkeypatch.setattr(
-        "src.tools.mark_ticket_done",
+        "src.tools.ticket_tools.mark_ticket_done",
         lambda *args, **kwargs: orig_mark_done(*args, **{**kwargs, "db_path": isolated_db}),
-        raising=False,
     )
     orig_complete = db_mod.complete_ticket_record if hasattr(db_mod, "complete_ticket_record") else None
 
     monkeypatch.setattr(
-        "src.tools.lookup_tickets",
+        "src.tools.ticket_tools.lookup_tickets",
         lambda *args, **kwargs: orig_lookup(*args, **{**kwargs, "db_path": isolated_db}),
-        raising=False,
     )
     if orig_complete is not None:
         monkeypatch.setattr(

@@ -17,7 +17,7 @@
 
 ## ✨ Why NexusOps?
 
-Modern IT & HR teams juggle repetitive tickets, scattered runbooks, and messy incident drafts. **NexusOps** brings them together behind a clean **FastAPI + React (Vite)** architecture powered by stateful **LangGraph** agents, **hybrid RAG**, **Recharts** telemetry dashboards, and production-grade guardrails.
+Modern IT & HR teams juggle repetitive tickets, scattered runbooks, and messy incident drafts. **NexusOps** brings them together behind a clean **FastAPI + React (Vite)** monorepo architecture powered by stateful **LangGraph** agents, **hybrid RAG**, **Recharts** telemetry dashboards, and production-grade guardrails.
 
 | Capability | What It Does |
 | :--- | :--- |
@@ -49,40 +49,42 @@ Modern IT & HR teams juggle repetitive tickets, scattered runbooks, and messy in
 flowchart LR
     subgraph UI["Frontend (frontend/)"]
         A[React + Vite App
-frontend/src/App.tsx] --> B[Observability Charts
+frontend/src/App.tsx] --> B[Tab Components
+ChatTab · TicketsTab · PolisherTab · LogsTab]
+        B --> B2[Observability Charts
 ObservabilityDashboard.tsx]
         A --> C[API Client
 frontend/src/lib/api.ts]
     end
 
-    subgraph API["Backend (api/)"]
+    subgraph API["Backend API (backend/api/)"]
         C -->|HTTP / JSON & NDJSON| D[FastAPI Server
-api/main.py + schemas.py]
+backend/api/main.py + schemas.py]
     end
 
-    subgraph Core["Orchestration (src/)"]
+    subgraph Core["Orchestration (backend/src/)"]
         D --> E[Main Agent Graph
-src/graph.py]
+backend/src/agents/main_graph.py]
         D --> F[Doc Polisher Workflow
-src/workflows/doc_refiner.py]
+backend/src/workflows/doc_refiner.py]
         D --> G[Batch Assigner
-src/batch/batch_assigner.py]
-        E --> H[Tools
-src/tools.py]
+backend/src/batch/batch_assigner.py]
+        E --> H[Tools Package
+backend/src/tools/]
         F --> I[Doc I/O
-src/workflows/doc_io.py]
+backend/src/workflows/doc_io.py]
     end
 
     subgraph Data["Storage & External Services"]
         H --> J[(ChromaDB
 data/chroma_db)]
         H --> K[Jira Cloud API
-src/config/jira_client.py]
+backend/src/config/jira_client.py]
         E --> L[(SQLite Checkpoints & App DB
 data/sqlite-db/)]
         G --> K
         M[KB Ingestion
-src/knowledge/kb_ingestion.py] --> J
+backend/src/knowledge/kb_ingestion.py] --> J
     end
 ```
 
@@ -93,10 +95,10 @@ src/knowledge/kb_ingestion.py] --> J
 ```mermaid
 stateDiagram-v2
     [*] --> LoadState : Thread ID / Checkpointer (checkpoints.db)
-    LoadState --> InputGuardrail : PII Scrubbing (src/security/pii_guard.py)
+    LoadState --> InputGuardrail : PII Scrubbing (backend/src/security/pii_guard.py)
     InputGuardrail --> IntentRouter : Classify (Chat / KB / Jira / Batch)
     IntentRouter --> KBSearch : ChromaDB + BM25 Retrieval
-    IntentRouter --> JiraTool : src/tools.py -> jira_client.py
+    IntentRouter --> JiraTool : backend/src/tools/ -> jira_client.py
     IntentRouter --> DirectReply : General IT Ops Q&A
     KBSearch --> SynthesizeResponse
     JiraTool --> SynthesizeResponse
@@ -113,9 +115,9 @@ stateDiagram-v2
 flowchart TD
     A[Upload Draft
 .md / .txt / .docx] --> B[Parse Document
-src/workflows/doc_io.py]
+backend/src/workflows/doc_io.py]
     B --> C[PII Scrub / Guardrail
-src/security/pii_guard.py]
+backend/src/security/pii_guard.py]
     C --> D[Plan & Human Approval
 langgraph interrupt/resume]
     D --> E[Execute & Review
@@ -123,9 +125,9 @@ Resilient LLM Chain]
     E --> F{Judge Score >= 8.5?}
     F -->|Needs Revision| E
     F -->|Pass| G[Grounding Check & Export
-src/workflows/doc_io.py]
+backend/src/workflows/doc_io.py]
     G --> H[UI Preview & Download
-frontend/src/App.tsx]
+frontend/src/components/PolisherTab.tsx]
 ```
 
 ---
@@ -134,58 +136,91 @@ frontend/src/App.tsx]
 
 ```text
 nexus-it-hr-ops-assistant/
-├── api/
-│   ├── main.py                      # FastAPI gateway, lifespan bootstrap & NDJSON streaming
-│   └── schemas.py                   # Pydantic request/response contracts
+├── backend/
+│   ├── api/
+│   │   ├── main.py                      # FastAPI gateway, lifespan bootstrap & NDJSON streaming
+│   │   └── schemas.py                   # Pydantic request/response contracts
+│   ├── src/
+│   │   ├── agents/
+│   │   │   ├── __init__.py              # Re-exports build_assistant_graph & checkpointer
+│   │   │   ├── main_graph.py            # StateGraph wiring & SQLite checkpointer
+│   │   │   ├── nodes.py                 # Context, decision routing & tool event nodes
+│   │   │   ├── helpers.py               # Intent classifiers, KB formatting & summarizer
+│   │   │   └── prompts/
+│   │   │       ├── __init__.py
+│   │   │       └── system_prompts.py    # Versioned system & summary prompts
+│   │   ├── tools/
+│   │   │   ├── __init__.py              # Re-exports TOOLS, schemas & helpers
+│   │   │   ├── triage_helpers.py        # Keyword triage & LLM subject/desc synthesis
+│   │   │   ├── kb_tools.py              # Hybrid KB search tool
+│   │   │   ├── employee_tools.py        # Employee directory lookup tool
+│   │   │   ├── ticket_tools.py          # Ticket lookup, create & Done transition tools
+│   │   │   └── doc_tools.py             # Document polisher tool
+│   │   ├── batch/
+│   │   │   ├── __init__.py
+│   │   │   ├── batch_assigner.py        # Background workload-aware ticket dispatch worker
+│   │   │   └── worker.py                # Standalone single-instance worker CLI
+│   │   ├── config/
+│   │   │   ├── config.py                # Settings, paths & environment configuration
+│   │   │   └── jira_client.py           # Jira Cloud REST API client & transitions
+│   │   ├── database/
+│   │   │   └── db.py                    # SQLite schema, CRUD & seed employees
+│   │   ├── knowledge/
+│   │   │   ├── kb_ingestion.py          # ChromaDB + BM25 hybrid RAG & SHA-256 manifest sync
+│   │   │   └── kb_viewer.py             # Local Markdown policy reader
+│   │   ├── logging/
+│   │   │   └── logger.py                # Structured JSONL telemetry logger
+│   │   ├── model/
+│   │   │   ├── llm_factory.py           # Multi-provider fallback chain & circuit breakers
+│   │   │   └── state.py                 # LangGraph state definition
+│   │   ├── security/
+│   │   │   └── pii_guard.py             # Reversible PII redaction guardrail
+│   │   ├── workflows/
+│   │   │   ├── doc_io.py                # .md / .txt / .docx parsing & export
+│   │   │   └── doc_refiner.py           # HITL Plan→Execute→Review→Judge→Grounding subgraph
+│   │   └── graph.py                     # Backward-compatible re-export shim
+│   ├── tests/
+│   │   ├── conftest.py                  # Shared offline pytest fixtures
+│   │   ├── unit/                        # Fast unit tests
+│   │   └── integration/                 # FastAPI, SQLite & hybrid RAG integration tests
+│   ├── evals/                           # Golden dataset & Hybrid RAG retrieval eval
+│   ├── Dockerfile                       # Backend container image
+│   └── requirements.txt                 # Python dependencies
 ├── frontend/
 │   ├── src/
-│   │   ├── App.tsx                  # Multi-tab React command center (Chat, Tickets, Polisher, Logs)
+│   │   ├── App.tsx                      # Thin shell: sidebar, tab switcher & shared state
 │   │   ├── components/
+│   │   │   ├── ChatTab.tsx              # Ops Assistant chat & process trace viewer
+│   │   │   ├── TicketsTab.tsx           # Tickets dashboard table
+│   │   │   ├── PolisherTab.tsx          # HITL Document Polisher UI
+│   │   │   ├── LogsTab.tsx              # Searchable JSONL log viewer + analytics
+│   │   │   ├── KbDocDrawer.tsx          # Slide-over Markdown policy viewer
 │   │   │   └── ObservabilityDashboard.tsx  # Recharts KPIs, Tool/Token/Cost & Process charts
 │   │   ├── lib/
-│   │   │   └── api.ts               # Typed REST & NDJSON streaming API client
-│   │   ├── index.css                # Tailwind CSS entry
-│   │   └── main.tsx                 # React root mount
-│   ├── Dockerfile                   # Multi-stage Node 20 build -> Nginx Alpine image
-│   ├── package.json                 # React, Vite, Tailwind, Lucide & Recharts deps
-│   └── vite.config.ts               # Vite dev server & /api proxy to port 8000
-├── src/
-│   ├── graph.py                     # Main LangGraph conversational & triage workflow
-│   ├── tools.py                     # Ticket, employee lookup & KB search tools
-│   ├── batch/
-│   │   ├── batch_assigner.py        # Background workload-aware ticket dispatch worker
-│   │   └── worker.py                # Standalone single-instance worker CLI
-│   ├── config/
-│   │   ├── config.py                # Settings, paths & environment configuration
-│   │   └── jira_client.py           # Jira Cloud REST API client & transitions
-│   ├── database/
-│   │   └── db.py                    # SQLite schema, CRUD & seed employees
-│   ├── knowledge/
-│   │   ├── kb_ingestion.py          # ChromaDB + BM25 hybrid RAG & SHA-256 manifest sync
-│   │   └── kb_viewer.py             # Local Markdown policy reader
-│   ├── logging/
-│   │   └── logger.py                # Structured JSONL telemetry logger
-│   ├── model/
-│   │   └── llm_factory.py           # Multi-provider fallback chain & circuit breakers
-│   ├── security/
-│   │   └── pii_guard.py             # Reversible PII redaction guardrail
-│   └── workflows/
-│       ├── doc_io.py                # .md / .txt / .docx parsing & export
-│       └── doc_refiner.py           # HITL Plan→Execute→Review→Judge→Grounding subgraph
+│   │   │   └── api.ts                   # Typed REST & NDJSON streaming API client
+│   │   ├── index.css                    # Tailwind CSS entry
+│   │   └── main.tsx                     # React root mount
+│   ├── Dockerfile                       # Multi-stage Node 20 build -> Nginx Alpine image
+│   ├── nginx.conf                       # SPA routing & /api/* reverse proxy config
+│   ├── package.json                     # React, Vite, Tailwind, Lucide & Recharts deps
+│   └── vite.config.ts                   # Vite dev proxy & vendor chunk splitting
 ├── data/
-│   ├── kb_docs/                     # Enterprise Markdown policies & runbooks
-│   ├── chroma_db/                   # Persistent ChromaDB vector store + manifest
-│   └── sqlite-db/                   # App DB & LangGraph checkpoints
-├── tests/                           # Offline unit & integration test suite
-├── evals/                           # Golden dataset & Hybrid RAG retrieval eval
-├── sample_docs/                     # Ready-to-test drafts for the Document Polisher
-├── logs/                            # Daily structured JSONL observability logs
-├── .env.example                     # Environment variable template
-├── Dockerfile.api                   # Backend container image
-├── requirements.txt                 # Python dependencies
-├── SYSTEM_DESIGN.md                 # Deep-dive architecture specification
-└── AWS_DEPLOYMENT_PLAN.md           # Production deployment plan for AWS ECS Fargate
+│   ├── kb_docs/                         # Versioned enterprise Markdown policies & runbooks
+│   ├── chroma_db/                       # Runtime ChromaDB vector store (gitignored / EFS)
+│   └── sqlite-db/                       # Runtime App DB & LangGraph checkpoints (gitignored / EFS)
+├── docs/
+│   ├── SYSTEM_DESIGN.md                 # Deep-dive architecture specification
+│   └── AWS_DEPLOYMENT_PLAN.md           # Production deployment plan for AWS ECS Fargate
+├── sample_docs/                         # Ready-to-test drafts for the Document Polisher
+├── logs/                                # Runtime daily structured JSONL logs (gitignored / EFS)
+├── .github/workflows/ci.yml             # CI: pytest, RAG eval & frontend build
+├── .dockerignore                        # Docker build context exclusions
+├── .env.example                         # Environment variable template
+├── docker-compose.yml                   # One-command local parity stack
+└── README.md
 ```
+
+> **Committed vs. Runtime Data:** `data/kb_docs/` and `sample_docs/` are versioned source assets. `data/chroma_db/`, `data/sqlite-db/`, and `logs/` are generated at runtime (gitignored locally and mounted on **Amazon EFS** in AWS ECS Fargate).
 
 ---
 
@@ -218,7 +253,7 @@ OLLAMA_MODEL=llama3.2
 
 # --- Jira Cloud Integration (optional; runs in local SQLite mode if unset) ---
 JIRA_ENABLED=false
-JIRA_BASE_URL=https://your-domain.atlassian.net
+JIRA_BASE_URL=[https://your-domain.atlassian.net](https://your-domain.atlassian.net)
 JIRA_EMAIL=you@company.com
 JIRA_API_TOKEN=your_jira_api_token
 
@@ -227,7 +262,7 @@ ENABLE_EMBEDDED_BATCH_WORKER=true
 BATCH_INTERVAL_SECONDS=120
 
 # --- Frontend (optional; Vite dev proxy & AWS ALB handle /api/* automatically) ---
-# VITE_API_URL=http://127.0.0.1:8000
+# VITE_API_URL=[http://127.0.0.1:8000](http://127.0.0.1:8000)
 
 # --- Observability (optional) ---
 LANGCHAIN_TRACING_V2=false
@@ -240,11 +275,11 @@ LANGCHAIN_PROJECT=nexus-ops
 ### 2. Local Setup (FastAPI + React)
 
 ```bash
-# Terminal 1: FastAPI backend (http://127.0.0.1:8000)
+# Terminal 1: FastAPI backend ([http://127.0.0.1:8000](http://127.0.0.1:8000))
 python -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-uvicorn api.main:app --reload --port 8000
+pip install -r backend/requirements.txt
+PYTHONPATH=backend uvicorn api.main:app --reload --port 8000
 
 # Terminal 2: React + Vite frontend (http://localhost:5173)
 cd frontend
@@ -252,14 +287,22 @@ npm install
 npm run dev
 ```
 
-*(If running with `ENABLE_EMBEDDED_BATCH_WORKER=false`, start the standalone worker in a third terminal: `python -m src.batch.worker`.)*
+*(If running with `ENABLE_EMBEDDED_BATCH_WORKER=false`, start the standalone worker in a third terminal: `PYTHONPATH=backend python -m src.batch.worker`.)*
 
-<details>
-<summary><b>3. Docker Setup (Build & Run)</b></summary>
+### 3. Docker Setup (Recommended: Docker Compose)
+
+Run from the **repository root** so `data/kb_docs/` stays in the build context:
 
 ```bash
-# Build images
-docker build -f Dockerfile.api -t nexusops-api .
+docker compose up --build
+```
+
+<details>
+<summary><b>Manual Docker Build & Run (optional)</b></summary>
+
+```bash
+# Build images (run from the repo root so data/kb_docs/ is in context)
+docker build -f backend/Dockerfile -t nexusops-api .
 docker build -f frontend/Dockerfile -t nexusops-ui frontend/
 
 # Run containers
@@ -278,25 +321,28 @@ NexusOps includes an offline, zero-cost unit/integration test suite and a Hybrid
 
 ```bash
 # Run all unit & integration tests
-.venv/bin/python -m pytest -v
+PYTHONPATH=backend .venv/bin/python -m pytest backend/tests -v
+
+# Run only fast unit tests
+PYTHONPATH=backend .venv/bin/python -m pytest backend/tests/unit -v
 
 # Run the offline Hybrid RAG retrieval eval
-.venv/bin/python evals/run_evals.py
+PYTHONPATH=backend .venv/bin/python backend/evals/run_evals.py
 ```
 
-### Test Coverage (`tests/`)
+### Test Coverage (`backend/tests/`)
 
 | File | Scope |
 | :--- | :--- |
-| `tests/test_assistant.py` | Department ticket prefixes (`CORPIT-`/`CORPHR-`), parametrized IT/HR & priority triage, hybrid KB local-path grounding, `employee_id` ownership guard + `In Progress → Done` transition, and FastAPI `/health`, `/employees`, `/chat` (mocked) smoke tests |
-| `tests/test_pii_guard.py` | Reversible PII redaction/restoration (emails, phones, IPv4, SSN, PAN, API keys/bearer tokens) and placeholder reuse |
-| `tests/test_batch_assigner.py` | Workload-aware agent selection tie-breaking, offline SQLite assignment sweeps, and idempotent second runs |
-| `tests/test_doc_refiner.py` | `.md`/`.txt` I/O & diff summary, protected-token extraction, JSON fence parsing, Judge/HITL routing, and Gemini Judge fallback |
-| `tests/test_jira_and_llm.py` | Offline Jira skip mode (`JIRA_ENABLED=false`), project key resolution, LLM factory error handling, and circuit breaker wrapper |
+| `backend/tests/integration/test_assistant.py` | Department ticket prefixes (`CORPIT-`/`CORPHR-`), parametrized IT/HR & priority triage, hybrid KB local-path grounding, `employee_id` ownership guard + `In Progress → Done` transition, and FastAPI `/health`, `/employees`, `/chat` (mocked) smoke tests |
+| `backend/tests/unit/test_pii_guard.py` | Reversible PII redaction/restoration (emails, phones, IPv4, SSN, PAN, API keys/bearer tokens) and placeholder reuse |
+| `backend/tests/unit/test_batch_assigner.py` | Workload-aware agent selection tie-breaking, offline SQLite assignment sweeps, and idempotent second runs |
+| `backend/tests/unit/test_doc_refiner.py` | `.md`/`.txt` I/O & diff summary, protected-token extraction, JSON fence parsing, Judge/HITL routing, and Gemini Judge fallback |
+| `backend/tests/unit/test_jira_and_llm.py` | Offline Jira skip mode (`JIRA_ENABLED=false`), project key resolution, LLM factory error handling, and circuit breaker wrapper |
 
-### Offline Hybrid RAG Retrieval Eval (`evals/`)
+### Offline Hybrid RAG Retrieval Eval (`backend/evals/`)
 
-Evaluated across **12 golden IT & HR policy queries** (`evals/golden_kb_eval.json`) against the **84 chunked policy documents** in `data/kb_docs/` using offline `DeterministicHashEmbeddings`:
+Evaluated across **12 golden IT & HR policy queries** (`backend/evals/golden_kb_eval.json`) against the **84 chunked policy documents** in `data/kb_docs/` using offline `DeterministicHashEmbeddings`:
 
 | Metric | Result |
 | :--- | :--- |
@@ -311,6 +357,5 @@ Evaluated across **12 golden IT & HR policy queries** (`evals/golden_kb_eval.jso
 
 | File | Purpose |
 | :--- | :--- |
-| `SYSTEM_DESIGN.md` | Architecture, Document Polisher design, PII guardrails, LLM fallbacks, and circuit breakers |
-| `AWS_DEPLOYMENT_PLAN.md` | Deployment plan for AWS ECS Fargate (FastAPI + React/Nginx + EFS) |
-| `README_DECOUPLED.md` | Optional guide for running the FastAPI API, standalone batch worker, and React UI separately |
+| `docs/SYSTEM_DESIGN.md` | Architecture, Document Polisher design, PII guardrails, LLM fallbacks, and circuit breakers |
+| `docs/AWS_DEPLOYMENT_PLAN.md` | Deployment plan for AWS ECS Fargate (FastAPI + React/Nginx + EFS) |
