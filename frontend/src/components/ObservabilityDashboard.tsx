@@ -72,7 +72,7 @@ export default function ObservabilityDashboard({ logs, sessionMetrics }: Props) 
         const msg = (entry.message || '').toLowerCase()
         const isCompletion = msg.includes('completed') || typeof entry.latency_ms === 'number'
         const prev = toolMap.get(entry.tool) || { count: 0, totalLatency: 0, latencySamples: 0 }
-        if (msg.includes('started') || (!isCompletion && prev.count === 0)) {
+        if (msg.includes('started') || (!isCompletion && prev.count === 0) || isCompletion) {
           prev.count += 1
         }
         if (typeof entry.latency_ms === 'number') {
@@ -89,6 +89,22 @@ export default function ObservabilityDashboard({ logs, sessionMetrics }: Props) 
 
       if (typeof entry.prompt_tokens === 'number') logPromptTokens += entry.prompt_tokens
       if (typeof entry.completion_tokens === 'number') logCompletionTokens += entry.completion_tokens
+    }
+
+    // Also include tool calls from the active browser session if not yet present in logs
+    const sessionToolCounts = new Map<string, number>()
+    for (const m of sessionMetrics) {
+      for (const t of m.tools || []) {
+        sessionToolCounts.set(t, (sessionToolCounts.get(t) || 0) + 1)
+      }
+    }
+    for (const [toolName, sCount] of sessionToolCounts.entries()) {
+      const existing = toolMap.get(toolName)
+      if (!existing) {
+        toolMap.set(toolName, { count: sCount, totalLatency: 0, latencySamples: 0 })
+      } else if (sCount > existing.count) {
+        existing.count = sCount
+      }
     }
 
     // Merge session token counts with any token fields present in logs
@@ -122,7 +138,7 @@ export default function ObservabilityDashboard({ logs, sessionMetrics }: Props) 
             turn: m.turn,
             prompt: m.promptTokens,
             completion: m.completionTokens,
-            costMicroUsd: Math.round(m.costUsd * 1_000_000) / 1_000, // milli-cents scale for chart clarity
+            costMicroUsd: Math.round(m.costUsd * 1_000_000) / 1_000,
           }))
         : [
             {

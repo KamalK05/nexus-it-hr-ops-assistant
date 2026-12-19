@@ -792,12 +792,24 @@ def agent_decision_node(state: AssistantState, config: RunnableConfig) -> dict[s
 
     if (_is_unresolved_issue_query(latest_text) or _is_pure_policy_query(latest_text)) and not _extract_ticket_id(latest_text):
         is_issue = _is_unresolved_issue_query(latest_text)
+        t_kb = time.perf_counter()
         articles = hybrid_kb_search(query=latest_text, top_k=3)
+        kb_latency_ms = round((time.perf_counter() - t_kb) * 1000, 2)
         tool_events.append({
             "tool_name": "knowledge_search",
             "tool_call_id": f"kb-{int(time.time() * 1000)}",
             "payload": {"found": len(articles) > 0, "retrieval_mode": "hybrid_cosine_bm25", "articles": articles},
         })
+        logger.info(
+            "knowledge_search completed",
+            extra={
+                "employee_id": emp_id,
+                "thread_id": thread_id,
+                "node": "agent_decision",
+                "tool": "knowledge_search",
+                "latency_ms": kb_latency_ms,
+            },
+        )
         steps = _append_step(steps, "knowledge_search", f"Retrieved {len(articles)} local KB guides", emp_id)
 
         response_text = _format_kb_response(articles, offer_ticket=is_issue)
